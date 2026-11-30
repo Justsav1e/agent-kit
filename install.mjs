@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +19,7 @@ const HELP = `Установка скиллов и правил для Claude Co
 
   --plain    без анимации и цвета
   --demo     только показать анимацию и меню: ничего не скачивается и не ставится
+  --eye      заставка с глазом вместо черепа
 `;
 
 // ---------- параметры
@@ -28,7 +30,7 @@ if (has("-h") || has("--help")) {
   process.exit(0);
 }
 for (const a of args) {
-  if (!["--plain", "--demo"].includes(a)) {
+  if (!["--plain", "--demo", "--eye"].includes(a)) {
     process.stderr.write(`Неизвестный параметр: ${a}\n\n${HELP}`);
     process.exit(1);
   }
@@ -91,7 +93,8 @@ process.on("SIGINT", () => {
   process.exit(130);
 });
 
-// ---------- заставка: глаз моргает, рвётся глитчем и собирается в ник
+// ---------- заставка: череп из точек Брайля рассыпается частицами и собирается в ник;
+// в старой консоли Windows (нет брайля) и в узком окне - глаз моргает и рвётся глитчем в ник
 const LOGO = [
   "     ██╗██╗   ██╗███████╗████████╗███████╗ █████╗ ██╗   ██╗ ██╗███████╗",
   "     ██║██║   ██║██╔════╝╚══██╔══╝██╔════╝██╔══██╗██║   ██║███║██╔════╝",
@@ -163,20 +166,73 @@ function paint(cells) {
   return s.replace(/\s+$/, "") + RESET;
 }
 
-async function intro() {
-  if (!TTY || width() < LW + 4) {
-    w(`\n  ${BOLD}${c(NEON, "JUSTSAV1E")}${RESET}  ${c(DARK, "agent-kit")}\n`);
-    return;
+// кадры из tools/tui-intro/video2tui.py (.tui.gz): { fps, palette, braille, variants: [{ w, h, frames }] }
+function loadFrames(file) {
+  try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString("utf8")); } catch { return null; }
+}
+
+// самый крупный размер кадров, который влезает в окно (с запасом на отступы), иначе null - тогда глаз
+function pickVariant(data) {
+  if (!data) return null;
+  const all = data.variants || [{ w: data.w, h: data.h, frames: data.frames }];
+  if (data.braille && !FANCY) return null;
+  const fit = all.filter((v) => v.h + 4 <= (out.rows || 24) && v.w + 4 <= width()).sort((a, b) => b.w - a.w)[0];
+  return fit ? { ...fit, fps: data.fps, palette: data.palette } : null;
+}
+
+function videoCells(data, i, AW) {
+  const s = [...data.frames[i]], pad = Math.max(0, Math.floor((AW - data.w) / 2));
+  return Array.from({ length: data.h }, (_, y) => {
+    const cells = Array.from({ length: AW }, () => ({ ch: " ", col: DARK }));
+    for (let x = 0; x < data.w && pad + x < AW; x++) {
+      const k = (y * data.w + x) * 2, ci = parseInt(s[k + 1], 36);
+      cells[pad + x] = ci ? { ch: s[k], col: data.palette[ci] } : { ch: " ", col: DARK };
+    }
+    return cells;
+  });
+}
+
+// частицы последнего кадра слетаются в буквы ника, лишние разлетаются и гаснут
+async function morph(frame, last, AW, PL, F) {
+  const H = last.length, src = [];
+  last.forEach((cells, y) => cells.forEach((cell, x) => { if (cell.ch !== " ") src.push({ x, y, ch: cell.ch, col: cell.col }); }));
+  for (let i = src.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [src[i], src[j]] = [src[j], src[i]]; }
+  const parts = [];
+  LOGO.forEach((line, y) => [...line].forEach((ch, x) => {
+    if (ch === " ") return;
+    const s = src.length ? src[parts.length % src.length] : { x: Math.random() * AW, y: Math.random() * H, col: NEON };
+    parts.push({ sx: s.x, sy: s.y, sch: s.ch || pick(NOISE), scol: s.col, x: PL + x, y: 1 + y, ch, col: grad(x / LW),
+      delay: 0.08 + Math.random() * 0.35 });
+  }));
+  const cx = AW / 2, cy = H / 2;
+  const spares = src.slice(parts.length).map((s) => {
+    const a = Math.atan2(s.y - cy, (s.x - cx) / 2) + (Math.random() - 0.5) * 0.6;
+    return { ...s, vx: Math.cos(a) * (8 + Math.random() * 18), vy: Math.sin(a) * (4 + Math.random() * 9), life: 0.25 + Math.random() * 0.45 };
+  });
+  const N = 40;
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const grid = Array.from({ length: H }, () => Array.from({ length: AW }, () => ({ ch: " ", col: DARK })));
+    const put = (x, y, cell) => { x = Math.round(x); y = Math.round(y); if (y >= 0 && y < H && x >= 0 && x < AW) grid[y][x] = cell; };
+    for (const p of spares) {
+      if (t >= p.life) continue;
+      const k = t / p.life;
+      put(p.x + p.vx * k * k, p.y + p.vy * k * k, { ch: k < 0.15 ? p.ch : pick(NOISE), col: mix(p.col, DARK, k) });
+    }
+    for (const p of parts) {
+      const k = clamp((t - p.delay) / (1 - p.delay)), e = ease(k), wob = (1 - e) * 1.5;
+      const settled = k >= 0.92;
+      put(lerp(p.sx, p.x, e) + (Math.random() - 0.5) * wob, lerp(p.sy, p.y, e), {
+        ch: settled || (k > 0.7 && Math.random() < k) ? p.ch : k === 0 ? p.sch : pick(NOISE),
+        col: settled ? p.col : k > 0.8 ? WHITE : mix(p.scol, p.col, e),
+      });
+    }
+    frame(t < 0.25 ? tear(grid, 0.3 * (1 - t * 4)) : grid);
+    await sleep(F);
   }
-  hideCursor();
-  w("\n");
-  let first = true;
-  const frame = (rows) => {
-    if (!first) w(`\x1b[${ROWS}A`);
-    first = false;
-    for (const cells of rows) w(`\r\x1b[2K  ${paint(cells)}\n`);
-  };
-  const F = 38;
+}
+
+async function eyeIntro(frame, F) {
   let look = 0;
   for (let i = 0; i <= 12; i++) { frame(eyeCells(ease(i / 12), 0)); await sleep(F); }
   for (const [to, n] of [[-5, 9], [5, 14], [0, 8]]) {
@@ -187,9 +243,39 @@ async function intro() {
   for (const o of [0.55, 0.15, 0, 0, 0.3, 0.75, 1]) { frame(eyeCells(o, 0)); await sleep(F); }
   await sleep(350);
   for (let i = 0; i < 9; i++) { frame(noisy(tear(eyeCells(1, 0), 0.25 + i * 0.08), 0.02 + i * 0.035)); await sleep(F); }
+}
+
+async function intro() {
+  if (!TTY || width() < LW + 4) {
+    w(`\n  ${BOLD}${c(NEON, "JUSTSAV1E")}${RESET}  ${c(DARK, "agent-kit")}\n`);
+    return;
+  }
+  hideCursor();
+  w("\n");
+  let lastH = 0;
+  const frame = (rows) => {
+    if (lastH) w(`\x1b[${lastH}A`);
+    lastH = rows.length;
+    for (const cells of rows) w(`\r\x1b[2K  ${paint(cells)}\n`);
+  };
+  const F = 38;
+  const video = has("--eye") ? null : pickVariant(loadFrames(path.join(KIT, "frames", "wd2-skull.tui.gz")));
+  const AW = video ? Math.max(LW, video.w) : LW, PL = Math.floor((AW - LW) / 2);
+  const padded = (rows) => (PL ? rows.map((cells) => [...new Array(PL).fill({ ch: " ", col: DARK }), ...cells]) : rows);
+  if (video) {
+    // кадры, короткий срыв на последнем, частицы слетаются в ник; потом область сжимается до ника
+    for (let i = 0; i < video.frames.length; i++) { frame(videoCells(video, i, AW)); await sleep(1000 / video.fps); }
+    const last = videoCells(video, video.frames.length - 1, AW);
+    for (let i = 0; i < 4; i++) { frame(noisy(tear(last, 0.4 + i * 0.1), 0.02 + i * 0.03)); await sleep(F); }
+    await morph(frame, last, AW, PL, F);
+    w(`\x1b[${lastH}A\x1b[0J\n`);
+    lastH = 0;
+  } else {
+    await eyeIntro(frame, F);
+  }
 
   const th = LOGO.map((line) => [...line].map((_, x) => (x / LW) * 0.55 + Math.random() * 0.45));
-  const N = 24;
+  const N = video ? -1 : 24; // после черепа ник уже собран частицами
   for (let i = 0; i <= N; i++) {
     const p = i / N;
     let rows = LOGO.map((line, y) => [...line].map((ch, x) => {
@@ -202,12 +288,12 @@ async function intro() {
     await sleep(F);
   }
   for (let s = -10; s <= LW + 14; s += 3) {
-    frame(LOGO.map((line, y) => [...line].map((ch, x) => ({
+    frame(padded(LOGO.map((line, y) => [...line].map((ch, x) => ({
       ch, col: mix(grad(x / LW), WHITE, 1 - Math.abs(x - y * 2 - s) / 5),
-    }))));
+    })))));
     await sleep(16);
   }
-  frame(LOGO.map((line) => [...line].map((ch, x) => ({ ch, col: grad(x / LW) }))));
+  frame(padded(LOGO.map((line) => [...line].map((ch, x) => ({ ch, col: grad(x / LW) })))));
 
   w("\n  ");
   for (const ch of "agent-kit » скиллы и правила для Claude Code и Codex") { w(c(MINT, ch)); await sleep(9); }
