@@ -89,7 +89,10 @@ const hideCursor = () => { if (TTY) { w("\x1b[?25l"); cursorHidden = true; } };
 const showCursor = () => { if (cursorHidden) { w("\x1b[?25h"); cursorHidden = false; } };
 const unraw = () => { try { if (process.stdin.isTTY) process.stdin.setRawMode(false); } catch { /* уже закрыт */ } };
 let child = null;
-process.on("exit", () => { unraw(); showCursor(); });
+// заставка идёт на отдельном экране терминала (как у TUI); при любом выходе - вернуть обычный
+let ALT = false;
+const leaveAlt = () => { if (ALT) { out.write("\x1b[?1049l"); ALT = false; } };
+process.on("exit", () => { leaveAlt(); unraw(); showCursor(); });
 process.on("SIGINT", () => {
   if (child) child.kill();
   showCursor();
@@ -179,7 +182,7 @@ function loadFrames(file) {
 function pickVariant(data) {
   if (!data) return null;
   const all = data.variants || [{ w: data.w, h: data.h, frames: data.frames }];
-  const fit = all.filter((v) => v.h + 4 <= (out.rows || 24) && v.w + 4 <= width()).sort((a, b) => b.w - a.w)[0];
+  const fit = all.filter((v) => v.h + 2 <= (out.rows || 24) && v.w + 2 <= width()).sort((a, b) => b.w - a.w)[0];
   return fit ? { ...fit, fps: data.fps, palette: data.palette, braille: data.braille } : null;
 }
 
@@ -218,14 +221,14 @@ function videoCells(data, i, AW) {
 
 // частицы последнего кадра слетаются в буквы ника, лишние разлетаются и гаснут
 async function morph(frame, last, AW, PL, F) {
-  const H = last.length, src = [];
+  const H = last.length, src = [], TY = Math.max(1, Math.floor((H - LOGO.length) / 2));
   last.forEach((cells, y) => cells.forEach((cell, x) => { if (cell.ch !== " ") src.push({ x, y, ch: cell.ch, col: cell.col }); }));
   for (let i = src.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [src[i], src[j]] = [src[j], src[i]]; }
   const parts = [];
   LOGO.forEach((line, y) => [...line].forEach((ch, x) => {
     if (ch === " ") return;
     const s = src.length ? src[parts.length % src.length] : { x: Math.random() * AW, y: Math.random() * H, col: NEON };
-    parts.push({ sx: s.x, sy: s.y, sch: s.ch || pick(NOISE), scol: s.col, x: PL + x, y: 1 + y, ch, col: grad(x / LW),
+    parts.push({ sx: s.x, sy: s.y, sch: s.ch || pick(NOISE), scol: s.col, x: PL + x, y: TY + y, ch, col: grad(x / LW),
       delay: 0.08 + Math.random() * 0.35 });
   }));
   const cx = AW / 2, cy = H / 2;
@@ -287,13 +290,21 @@ async function intro() {
   const AW = video ? Math.max(LW, video.w) : LW, PL = Math.floor((AW - LW) / 2);
   const padded = (rows) => (PL ? rows.map((cells) => [...new Array(PL).fill({ ch: " ", col: DARK }), ...cells]) : rows);
   if (video) {
-    // кадры, короткий срыв на последнем, частицы слетаются в ник; потом область сжимается до ника
-    for (let i = 0; i < video.frames.length; i++) { frame(videoCells(video, i, AW)); await sleep(1000 / video.fps); }
+    // на отдельном экране терминала, по центру окна, как TUI: кадры, срыв на последнем, частицы
+    // слетаются в ник. Потом обычный экран - ник и меню остаются в истории терминала, кадры нет.
+    // В Windows Terminal точки брайля мелкие - жирное начертание делает их крупнее и плотнее
+    const ink = WIN ? BOLD : "";
+    w("\x1b[?1049h\x1b[2J");
+    ALT = true;
+    const top = Math.max(0, Math.floor(((out.rows || 24) - video.h) / 2));
+    const left = Math.max(0, Math.floor((width() - AW) / 2));
+    const full = (rows) => rows.forEach((cells, y) => w(`\x1b[${top + y + 1};1H\x1b[2K\x1b[${left + 1}G${ink}${paint(cells)}`));
+    for (let i = 0; i < video.frames.length; i++) { full(videoCells(video, i, AW)); await sleep(1000 / video.fps); }
     const last = videoCells(video, video.frames.length - 1, AW);
-    for (let i = 0; i < 4; i++) { frame(noisy(tear(last, 0.4 + i * 0.1), 0.02 + i * 0.03)); await sleep(F); }
-    await morph(frame, last, AW, PL, F);
-    w(`\x1b[${lastH}A\x1b[0J\n`);
-    lastH = 0;
+    for (let i = 0; i < 4; i++) { full(noisy(tear(last, 0.4 + i * 0.1), 0.02 + i * 0.03)); await sleep(F); }
+    await morph(full, last, AW, PL, F);
+    await sleep(250);
+    leaveAlt();
   } else {
     await eyeIntro(frame, F);
   }
