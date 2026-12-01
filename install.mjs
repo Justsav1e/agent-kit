@@ -182,8 +182,55 @@ function loadFrames(file) {
 function pickVariant(data) {
   if (!data) return null;
   const all = data.variants || [{ w: data.w, h: data.h, frames: data.frames }];
-  const fit = all.filter((v) => v.h + 2 <= (out.rows || 24) && v.w + 2 <= width()).sort((a, b) => b.w - a.w)[0];
-  return fit ? { ...fit, fps: data.fps, palette: data.palette, braille: data.braille } : null;
+  const rows = out.rows || 24, cols = width();
+  const fit = all.filter((v) => v.h + 2 <= rows && v.w + 2 <= cols).sort((a, b) => b.w - a.w)[0];
+  if (!fit) return null;
+  const v = { ...fit, fps: data.fps, palette: data.palette, braille: data.braille };
+  // окно больше самого крупного варианта - растягиваем кадры под окно, сохраняя пропорции
+  const H = Math.min(rows - 2, Math.floor((cols - 2) * fit.h / fit.w)), W = Math.round(H * fit.w / fit.h);
+  return data.braille && W > fit.w * 1.1 ? scaleVariant(v, W, H) : v;
+}
+
+// брайль-кадры крупнее: плотность точек исходного кадра (среднее по окну, которое накрывает новая
+// точка) и заново расставленные точки упорядоченным растром Байера. Поверхности остаются гладкими,
+// без ряби, которая получается, если просто растянуть точки
+const DOT_BIT = [[0, 1, 2, 6], [3, 4, 5, 7]];
+const BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]].map((r) => r.map((v) => (v + 0.5) / 16));
+function scaleVariant(v, W, H) {
+  const sw = v.w * 2, sh = v.h * 4, tw = W * 2, th = H * 4;
+  const make = (i) => {
+    const src = [...v.frames[i]];
+    const g = new Float32Array(sw * sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      const k = ((y >> 2) * v.w + (x >> 1)) * 2;
+      g[y * sw + x] = parseInt(src[k + 1], 36) ? ((src[k].codePointAt(0) - 0x2800) >> DOT_BIT[x & 1][y & 3]) & 1 : 0;
+    }
+    // плотность: среднее по окну источника, которое накрывает точка нового кадра (минимум 3×3)
+    const rx = Math.max(1, sw / tw) * 1.5, ry = Math.max(1, sh / th) * 1.5;
+    const sample = (fx, fy) => {
+      let s = 0, n = 0;
+      for (let y = Math.floor(fy - ry); y <= Math.ceil(fy + ry); y++) for (let x = Math.floor(fx - rx); x <= Math.ceil(fx + rx); x++) {
+        if (x < 0 || y < 0 || x >= sw || y >= sh) continue;
+        const w = Math.max(0, 1 - Math.abs(x - fx) / (rx + 0.5)) * Math.max(0, 1 - Math.abs(y - fy) / (ry + 0.5));
+        s += g[y * sw + x] * w; n += w;
+      }
+      return n ? s / n : 0;
+    };
+    let buf = "";
+    for (let Y = 0; Y < H; Y++) for (let X = 0; X < W; X++) {
+      let n = 0;
+      for (let dx = 0; dx < 2; dx++) for (let dy = 0; dy < 4; dy++) {
+        const tx = X * 2 + dx, ty = Y * 4 + dy;
+        const d = sample((tx + 0.5) * sw / tw - 0.5, (ty + 0.5) * sh / th - 0.5);
+        if (d > BAYER[ty & 3][tx & 3]) n |= 1 << DOT_BIT[dx][dy];
+      }
+      const k = (Math.floor(Y * v.h / H) * v.w + Math.floor(X * v.w / W)) * 2;
+      buf += n ? String.fromCodePoint(0x2800 + n) + (src[k + 1] !== "0" ? src[k + 1] : "1") : " 0";
+    }
+    return buf;
+  };
+  // кадр считается перед показом (~15 мс при 66 мс на кадр) - без паузы перед заставкой
+  return { ...v, w: W, h: H, frames: new Array(v.frames.length), make };
 }
 
 // старая консоль Windows (conhost) не рисует брайль: каждую клетку 2×4 точки переводим в блоки
@@ -206,6 +253,7 @@ function toBlock(ch) {
 }
 
 function videoCells(data, i, AW) {
+  if (data.make && data.frames[i] === undefined) data.frames[i] = data.make(i);
   const s = [...data.frames[i]], pad = Math.max(0, Math.floor((AW - data.w) / 2));
   const glyph = data.braille && !FANCY ? toBlock : (ch) => ch;
   return Array.from({ length: data.h }, (_, y) => {
