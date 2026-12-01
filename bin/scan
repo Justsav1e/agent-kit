@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Локальный security-скан репозитория: секреты (gitleaks), уязвимые зависимости
+# (osv-scanner), опасные места в коде (semgrep). Исходный код никуда не уходит:
+# osv-scanner сверяет со своей базой только список зависимостей, semgrep с
+# --metrics=off скачивает публичные правила. Вывод короткий, полные отчёты - в OUT.
+#
+#   scan [путь=.] [--base REF]   # --base: только изменения относительно REF (semgrep + gitleaks)
+#
+# Код выхода 0 - всё проверено и находок нет. 1 - есть находки ИЛИ часть не проверена
+# (сканера нет, сбой сети, ошибки разбора): что именно - написано в выводе.
+# На Windows запускать из Git Bash или WSL.
+set -uo pipefail
+
+ROOT=.; BASE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base) BASE="${2:?--base: нужен REF, например main}"; shift 2 ;;
+    -h|--help) sed -n 2,11p "$0"; exit 0 ;;
+    *) ROOT="$1"; shift ;;
+  esac
+done
+cd "$ROOT" || exit 2
+OUT="${SCAN_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/scan-$(basename "$PWD").XXXXXX")}" || exit 2
+mkdir -p "$OUT"
+EXCL=(--exclude node_modules --exclude .venv --exclude venv --exclude dist --exclude .next --exclude build --exclude vendor)
+rc=0
+gaps=()
+# без сканера или при сбое - пробел в проверке, а не «чисто»
+have() { command -v "$1" >/dev/null 2>&1 && return 0; echo "## $1: не установлен - НЕ проверено"; gaps+=("$1 не установлен"); rc=1; return 1; }
+isgit() { git rev-parse --is-inside-work-tree >/dev/null 2>&1; }  # и в worktree/сабмодуле, где .git - файл
+
+if have gitleaks; then
+  echo "## gitleaks"
+  if isgit; then
+    range=(); [ -n "$BASE" ] && range=(--log-opts="$BASE..HEAD")
+    gitleaks git --no-banner --redact "${range[@]}" -r "$OUT/gitleaks.json" . >/dev/null 2>"$OUT/gitleaks.log"; g=$?
+  else
+    [ -n "$BASE" ] && echo "  не git-репозиторий: --base не применён, проверена папка целиком"
+    gitleaks dir --no-banner --redact -r "$OUT/gitleaks.json" . >/dev/null 2>"$OUT/gitleaks.log"; g=$?
+  fi
+  if python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(f'findings: {len(d)}');[print(f\"  {x['RuleID']} {x['File']}:{x['StartLine']} {x.get('Commit','')[:8]}\") for x in d[:20]]" "$OUT/gitleaks.json" 2>/dev/null; then
+    [ $g -ne 0 ] && rc=1
+  else
+    echo "  ошибка - НЕ проверено, см. $OUT/gitleaks.log"; gaps+=("gitleaks: ошибка"); rc=1
+  fi
+fi
+
+if have osv-scanner; then
+  echo "## osv-scanner"
+  osv-scanner scan source -r --format json . >"$OUT/osv.json" 2>"$OUT/osv.log"; o=$?
+  # 0 - уязвимостей нет, 1 - есть, 128 - не нашлось ни одного lock-файла; прочее - сбой (сеть, API)
+  if [ $o -eq 128 ]; then
+    echo "  lock-файлов нет - зависимости не проверялись"
+  elif [ $o -le 1 ] && python3 - "$OUT/osv.json" <<'PY' 2>/dev/null
+import json,sys
+d=json.load(open(sys.argv[1])); n=0
+for r in d.get("results",[]):
+    for p in r.get("packages",[]):
+        ids=[v["id"] for v in p.get("vulnerabilities",[])]
+        if ids:
+            n+=1
+            if n<=25: print(f"  {p['package']['name']} {p['package'].get('version','')}: {', '.join(ids[:4])} ({r['source']['path'].split('/')[-1]})")
+print(f"vulnerable packages: {n}")
+PY
+  then
+    [ $o -eq 1 ] && rc=1
+  else
+    echo "  ошибка (код $o) - НЕ проверено, см. $OUT/osv.log"; gaps+=("osv-scanner: ошибка"); rc=1
+  fi
+fi
+
+if have semgrep; then
+  echo "## semgrep (p/default)"
+  diff=(); [ -n "$BASE" ] && diff=(--baseline-commit "$BASE")
+  semgrep scan --config p/default --metrics=off --quiet "${EXCL[@]}" "${diff[@]}" --json -o "$OUT/semgrep.json" . 2>"$OUT/semgrep.log"
+  python3 - "$OUT/semgrep.json" <<'PY' 2>/dev/null
+import json,sys
+d=json.load(open(sys.argv[1])); r=d["results"]; e=d["errors"]
+print(f"findings: {len(r)}, files scanned: {len(d['paths']['scanned'])}, errors: {len(e)}")
+for x in r[:30]:
+    print(f"  [{x['extra']['severity']}] {x['check_id'].split('.')[-1]} {x['path']}:{x['start']['line']}")
+if e: print("  есть ошибки разбора - часть файлов НЕ проверена")
+sys.exit(1 if (r or e) else 0)
+PY
+  s=$?
+  if [ $s -eq 1 ]; then rc=1
+  elif [ $s -ne 0 ]; then echo "  ошибка - НЕ проверено, см. $OUT/semgrep.log"; gaps+=("semgrep: ошибка"); rc=1
+  fi
+fi
+
+[ ${#gaps[@]} -gt 0 ] && echo "НЕ проверено: ${gaps[*]}"
+echo "reports: $OUT"
+exit $rc

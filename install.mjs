@@ -3,6 +3,7 @@
 // правила AGENTS.md - в ~/.claude/CLAUDE.md и ~/.codex/AGENTS.md. Без зависимостей.
 // Обычно запускается через install.bat / install.sh.
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -426,6 +427,62 @@ function placeRules(agents) {
   }
 }
 
+// рабочая папка (workspace/) и ревьюеры (agents/) - копии шаблона с журналом .agent-kit.json
+// (файл → хеш того, что мы положили). Повторный запуск: нетронутое пользователем - обновляем,
+// изменённое или удалённое им - не трогаем, своё (не наше) - не трогаем никогда.
+// Символические ссылки не открываем: пишем только обычные файлы внутри цели.
+const KIT_PATH = (s) => s.replaceAll("~/.agent-kit", tilde(KIT));
+const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+
+function syncTemplate(src, dst, { rewrite = (s) => s } = {}) {
+  const stat = { added: 0, updated: 0, kept: 0, skipped: 0 };
+  const root = path.resolve(dst);
+  const journalFile = path.join(root, ".agent-kit.json");
+  const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+  if (isLink(root)) { stat.skipped++; return stat; }
+  fs.mkdirSync(root, { recursive: true });
+  let journal = {};
+  try { if (!isLink(journalFile)) journal = JSON.parse(fs.readFileSync(journalFile, "utf8")); } catch { journal = {}; }
+  const walk = (from, rel) => {
+    for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      const to = path.join(root, ...r.split("/"));
+      if (isLink(to) || path.relative(root, to).startsWith("..")) { stat.skipped++; continue; }
+      if (e.isDirectory()) { fs.mkdirSync(to, { recursive: true }); walk(path.join(from, e.name), r); continue; }
+      const body = Buffer.from(rewrite(fs.readFileSync(path.join(from, e.name), "utf8")), "utf8");
+      const ours = journal[r];
+      if (!fs.existsSync(to)) {
+        if (ours) { stat.kept++; continue; }        // удалил пользователь - не возвращаем
+        fs.writeFileSync(to, body, { flag: "wx" });  // wx: не писать поверх того, что появилось между проверкой и записью
+        journal[r] = sha(body); stat.added++;
+      } else if (ours && sha(fs.readFileSync(to)) === ours) {
+        if (ours !== sha(body)) { fs.writeFileSync(to, body); journal[r] = sha(body); stat.updated++; }
+        else stat.kept++;
+      } else stat.kept++;                             // изменён пользователем или не наш
+    }
+  };
+  walk(src, "");
+  if (!isLink(journalFile)) fs.writeFileSync(journalFile, JSON.stringify(journal, null, 1) + "\n");
+  return stat;
+}
+
+function placeWorkspace(dir) {
+  if (DEMO) { okLine(tilde(dir), "демо - не создано"); return; }
+  const fresh = !fs.existsSync(dir);
+  const st = syncTemplate(path.join(KIT, "workspace"), dir, { rewrite: KIT_PATH });
+  const files = (n) => `${n} ${plural(n, ["файл", "файла", "файлов"])}`;
+  okLine(tilde(dir), fresh ? `создана, ${files(st.added)}`
+    : `новых ${st.added}, обновлено ${st.updated}, не тронуто ${st.kept}${st.skipped ? `, ссылок пропущено ${st.skipped}` : ""}`);
+}
+
+// независимые ревьюеры для Claude Code: code-reviewer и security-reviewer (~/.claude/agents)
+function placeReviewers(agents) {
+  if (!agents.includes("claude-code")) return;
+  if (DEMO) { okLine("code-reviewer, security-reviewer", "демо - не записано"); return; }
+  const st = syncTemplate(path.join(KIT, "agents"), path.join(HOME, ".claude", "agents"), { rewrite: KIT_PATH });
+  okLine("code-reviewer, security-reviewer", st.added || st.updated ? "на месте" : "без изменений");
+}
+
 function box(lines) {
   const inner = Math.max(...lines.map(visible)) + 4;
   const edge = (l, r) => [...(l + "═".repeat(inner) + r)].map((ch, i) => c(grad(i / (inner + 2)), ch)).join("");
@@ -526,6 +583,20 @@ async function main() {
     { label: "Подключить", note: "бесплатно, без ключа" },
     { label: "Не нужно" },
   ])) === 0;
+  const homeWs = path.join(HOME, "agent-workspace");
+  const here = process.cwd();
+  const inside = (a, b) => { const r = path.relative(b, a); return r === "" || (!r.startsWith("..") && !path.isAbsolute(r)); };
+  // текущую папку предлагаем, только если это не дом, не сам набор и не чужой git-проект
+  const hereOk = here !== HOME && !inside(here, KIT) && path.resolve(here) !== homeWs
+    && !spawnSync("git", ["-C", here, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" }).stdout?.startsWith("true");
+  const wsItems = [
+    { label: "Создать рабочую папку", note: tilde(homeWs), dir: homeWs },
+    ...(hereOk ? [{ label: "В текущей папке", note: tilde(here), dir: here }] : []),
+    { label: "Не нужно", note: "только скиллы и правила", dir: null },
+  ];
+  // без терминала (CI, перенаправление) молча папку не создаём
+  const workspace = wsItems[await choose("Рабочая папка - правила, процессы и шаблон проекта", wsItems,
+    process.stdin.isTTY ? 0 : wsItems.length - 1)].dir;
   const total = tasks.reduce((s, t) => s + t.count, 0);
   const log = openLog();
   section(`Скиллы: ${total} ${skillsWord(total)} из ${tasks.length} ${plural(tasks.length, ["источника", "источников", "источников"])}`);
@@ -568,6 +639,11 @@ async function main() {
 
   section("Правила для агента");
   placeRules(agents);
+  placeReviewers(agents);
+  if (workspace) {
+    section("Рабочая папка");
+    placeWorkspace(workspace);
+  }
   if (context7) {
     section("Context7");
     connectContext7(withCli);
@@ -581,6 +657,7 @@ async function main() {
       "Запустите ещё раз - установленное просто обновится"]
     : [`${BOLD}${c(NEON, "Готово")}${RESET}: ${done} ${skillsWord(done)} на месте`,
       `Перезапустите ${who} - скиллы появятся`,
+      ...(workspace ? [`Работайте из ${tilde(workspace)}: агент начнёт с START-HERE.md`] : []),
       c(DARK, "Повторный запуск обновит всё до свежих версий")];
   box(lines);
   w(`\n  ${c(DARK, "justsav1e")} ${c(NEON, "♥")}\n\n`);
