@@ -8,12 +8,16 @@
   $repo = 'https://github.com/Justsav1e/agent-kit.git'
   $dir = if ($env:AGENT_KIT_DIR) { $env:AGENT_KIT_DIR } else { Join-Path $HOME '.agent-kit' }
 
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Host 'Node.js not found. Install version 22 or newer: https://nodejs.org (or: winget install OpenJS.NodeJS.LTS)'
-    return
-  }
-  if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    Write-Host 'git not found. Install it: https://git-scm.com (or: winget install Git.Git)'
+  # everything at once, one list: otherwise people install one thing, rerun and only then learn about the next
+  $missing = @()
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { $missing += ,@('Node.js 22 or newer (with npm): https://nodejs.org', 'OpenJS.NodeJS.LTS') }
+  elseif (-not (Get-Command npx -ErrorAction SilentlyContinue)) { $missing += ,@('npm/npx (comes with Node.js): https://nodejs.org', 'OpenJS.NodeJS.LTS') }
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { $missing += ,@('git: https://git-scm.com', 'Git.Git') }
+  if ($missing.Count) {
+    Write-Host 'Install these first, then open a new PowerShell window and run the same command again:'
+    foreach ($m in $missing) { Write-Host ('  - ' + $m[0]) }
+    Write-Host 'With winget:'
+    foreach ($m in $missing) { Write-Host ('  winget install -e --id ' + $m[1]) }
     return
   }
 

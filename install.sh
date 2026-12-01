@@ -7,8 +7,18 @@
 REPO="https://github.com/Justsav1e/agent-kit.git"
 DIR="${AGENT_KIT_DIR:-$HOME/.agent-kit}"
 
-command -v node >/dev/null 2>&1 || { echo "Node.js not found. Install version 22 or newer: https://nodejs.org"; exit 1; }
-command -v git >/dev/null 2>&1 || { echo "git not found. Install it: https://git-scm.com"; exit 1; }
+# everything at once, one list: otherwise people install one thing, rerun and only then learn about the next
+MISSING=""
+command -v node >/dev/null 2>&1 || MISSING="$MISSING
+  - Node.js 22 or newer (with npm): https://nodejs.org"
+command -v node >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1 && MISSING="$MISSING
+  - npm/npx (comes with Node.js): https://nodejs.org"
+command -v git >/dev/null 2>&1 || MISSING="$MISSING
+  - git: https://git-scm.com"
+if [ -n "$MISSING" ]; then
+  echo "Install these first, then run the same command again:$MISSING"
+  exit 1
+fi
 
 HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
 if [ -n "$HERE" ] && [ -f "$HERE/install.mjs" ]; then

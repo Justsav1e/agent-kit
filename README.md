@@ -43,13 +43,20 @@
 
 ## Установка
 
-Нужны [Node.js](https://nodejs.org) 22 или новее и [git](https://git-scm.com).
-Дальше - одна команда.
+Нужны [Node.js](https://nodejs.org) 22 или новее (вместе с ним ставится npm) и
+[git](https://git-scm.com). Чего не хватает - установщик скажет сразу одним
+списком, на Windows - с командами `winget`. Дальше - одна команда.
 
 **Windows** - в PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/Justsav1e/agent-kit/main/install.ps1 | iex
+```
+
+или в обычной командной строке (cmd):
+
+```bat
+curl -fsSLo "%TEMP%\agent-kit.bat" https://raw.githubusercontent.com/Justsav1e/agent-kit/main/install.bat && "%TEMP%\agent-kit.bat"
 ```
 
 **macOS / Linux** - в терминале:
@@ -90,9 +97,10 @@ Claude Code или Codex.
 посмотреть анимацию и меню, ничего не ставить, `--eye` - заставка с глазом вместо черепа.
 
 Заставка: череп из точек Брайля рассыпается частицами и собирается в ник. Ему нужно
-окно хотя бы 80×25 символов; в окне меньше и в старой консоли Windows без брайля
-показывается глаз. Череп - кадры фона меню Watch Dogs 2 (© Ubisoft), переведённые в
-символы: `frames/wd2-skull.tui.gz`.
+окно хотя бы 80×25 символов, в окне меньше показывается глаз. В старой консоли
+Windows (cmd без Windows Terminal) брайля нет - череп рисуется полублоками ▀▄█.
+Череп - кадры фона меню Watch Dogs 2 (© Ubisoft), переведённые в символы:
+`frames/wd2-skull.tui.gz`.
 
 </details>
 

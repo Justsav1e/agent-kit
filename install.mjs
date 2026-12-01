@@ -46,7 +46,8 @@ const COLOR = TTY && !("NO_COLOR" in process.env);
 const TRUECOLOR = WIN || Boolean(process.env.WT_SESSION) || /truecolor|24bit/i.test(process.env.COLORTERM || "")
   || /iTerm|WezTerm|vscode|ghostty/i.test(process.env.TERM_PROGRAM || "");
 // в старой консоли Windows (conhost + Consolas) нет брайля и галочек
-const FANCY = !WIN || Boolean(process.env.WT_SESSION);
+// AGENT_KIT_CONHOST=1 - показать, как это выглядит в старой консоли, на любой системе
+const FANCY = !process.env.AGENT_KIT_CONHOST && (!WIN || Boolean(process.env.WT_SESSION));
 const G = FANCY ? { spin: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", ok: "✔", fail: "✖" } : { spin: "|/-\\", ok: "√", fail: "x" };
 // растровый шрифт старой консоли рисует только кодовую страницу 866: остальное - в ASCII
 const NARROW = { "«": "<", "»": ">", "•": "*", "…": "...", "♥": "<3", "✔": "v", "✖": "x", "❯": ">" };
@@ -176,18 +177,36 @@ function loadFrames(file) {
 function pickVariant(data) {
   if (!data) return null;
   const all = data.variants || [{ w: data.w, h: data.h, frames: data.frames }];
-  if (data.braille && !FANCY) return null;
   const fit = all.filter((v) => v.h + 4 <= (out.rows || 24) && v.w + 4 <= width()).sort((a, b) => b.w - a.w)[0];
-  return fit ? { ...fit, fps: data.fps, palette: data.palette } : null;
+  return fit ? { ...fit, fps: data.fps, palette: data.palette, braille: data.braille } : null;
+}
+
+// старая консоль Windows (conhost) не рисует брайль: каждую клетку 2×4 точки переводим в
+// полублоки кодовой страницы 437/866: точка в верхней половине - ▀, в нижней - ▄, в обеих - █
+const BLOCKS = new Map();
+function toBlock(ch) {
+  let b = BLOCKS.get(ch);
+  if (b !== undefined) return b;
+  const n = ch.codePointAt(0) - 0x2800;
+  if (n < 0 || n > 0xff) b = ch;
+  else {
+    const bit = (k) => (n >> k) & 1;
+    const top = bit(0) | bit(3) | bit(1) | bit(4), bottom = bit(2) | bit(5) | bit(6) | bit(7);
+    b = top && bottom ? "█" : top ? "▀" : bottom ? "▄" : " ";
+  }
+  BLOCKS.set(ch, b);
+  return b;
 }
 
 function videoCells(data, i, AW) {
   const s = [...data.frames[i]], pad = Math.max(0, Math.floor((AW - data.w) / 2));
+  const glyph = data.braille && !FANCY ? toBlock : (ch) => ch;
   return Array.from({ length: data.h }, (_, y) => {
     const cells = Array.from({ length: AW }, () => ({ ch: " ", col: DARK }));
     for (let x = 0; x < data.w && pad + x < AW; x++) {
       const k = (y * data.w + x) * 2, ci = parseInt(s[k + 1], 36);
-      cells[pad + x] = ci ? { ch: s[k], col: data.palette[ci] } : { ch: " ", col: DARK };
+      const ch = ci ? glyph(s[k]) : " ";
+      cells[pad + x] = ch !== " " ? { ch, col: data.palette[ci] } : { ch: " ", col: DARK };
     }
     return cells;
   });
@@ -554,12 +573,24 @@ async function main() {
 
   if (DEMO) w(`\n  ${c(MINT, "Демо: ничего не скачивается и не устанавливается")}\n`);
   section("Проверка");
+  // всё сразу, одним списком: иначе человек ставит одно, запускает снова - и узнаёт про второе
   const [major] = process.versions.node.split(".").map(Number);
-  if (major < 22) fail(`Node.js ${process.versions.node} слишком старый, нужен 22 или новее: https://nodejs.org`);
-  okLine(`Node.js ${process.versions.node}`);
-  const git = version("git");
-  if (!git) fail("Нет git. Поставьте: https://git-scm.com и запустите установщик ещё раз");
-  okLine(`git ${git}`);
+  const git = version("git"), npx = version("npx");
+  const missing = [];
+  if (major < 22) missing.push([`Node.js ${process.versions.node} - нужен 22 или новее`, "https://nodejs.org", "OpenJS.NodeJS.LTS"]);
+  else okLine(`Node.js ${process.versions.node}`);
+  if (!npx) missing.push(["npm и npx (ставятся вместе с Node.js)", "https://nodejs.org", "OpenJS.NodeJS.LTS"]);
+  else okLine(`npx ${npx}`);
+  if (!git) missing.push(["git", "https://git-scm.com", "Git.Git"]);
+  else okLine(`git ${git}`);
+  if (missing.length) {
+    for (const [what, url] of missing) failLine(what, url);
+    if (WIN) {
+      w(`\n  ${c(MINT, "Через winget:")}\n`);
+      for (const id of new Set(missing.map((m) => m[2]))) w(`    winget install -e --id ${id}\n`);
+    }
+    fail("Поставьте всё из списка выше, откройте новое окно терминала и запустите установщик ещё раз");
+  }
 
   const found = { "claude-code": Boolean(version("claude")), codex: Boolean(version("codex")) };
   const mark = (a) => (found[a] ? "найден" : "не найден");
