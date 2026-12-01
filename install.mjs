@@ -45,9 +45,12 @@ const TTY = Boolean(out.isTTY) && !has("--plain") && !process.env.CI;
 const COLOR = TTY && !("NO_COLOR" in process.env);
 const TRUECOLOR = WIN || Boolean(process.env.WT_SESSION) || /truecolor|24bit/i.test(process.env.COLORTERM || "")
   || /iTerm|WezTerm|vscode|ghostty/i.test(process.env.TERM_PROGRAM || "");
-// в старой консоли Windows (conhost + Consolas) нет брайля и галочек
+// в старой консоли Windows (conhost + Consolas) нет брайля и галочек. На Windows 11 cmd и PowerShell
+// по умолчанию открываются в Windows Terminal, но при такой передаче WT_SESSION не выставляется -
+// поэтому Windows 11 (сборка 22000+) считаем способной на брайль
 // AGENT_KIT_CONHOST=1 - показать, как это выглядит в старой консоли, на любой системе
-const FANCY = !process.env.AGENT_KIT_CONHOST && (!WIN || Boolean(process.env.WT_SESSION));
+const WIN11 = WIN && Number(os.release().split(".")[2]) >= 22000;
+const FANCY = !process.env.AGENT_KIT_CONHOST && (!WIN || WIN11 || Boolean(process.env.WT_SESSION));
 const G = FANCY ? { spin: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", ok: "✔", fail: "✖" } : { spin: "|/-\\", ok: "√", fail: "x" };
 // растровый шрифт старой консоли рисует только кодовую страницу 866: остальное - в ASCII
 const NARROW = { "«": "<", "»": ">", "•": "*", "…": "...", "♥": "<3", "✔": "v", "✖": "x", "❯": ">" };
@@ -181,8 +184,8 @@ function pickVariant(data) {
   return fit ? { ...fit, fps: data.fps, palette: data.palette, braille: data.braille } : null;
 }
 
-// старая консоль Windows (conhost) не рисует брайль: каждую клетку 2×4 точки переводим в
-// полублоки кодовой страницы 437/866: точка в верхней половине - ▀, в нижней - ▄, в обеих - █
+// старая консоль Windows (conhost) не рисует брайль: каждую клетку 2×4 точки переводим в блоки
+// кодовой страницы 437/866 по плотности: плотные обе половины - ▒▓█, одна - ▀ или ▄, редкие точки - ░
 const BLOCKS = new Map();
 function toBlock(ch) {
   let b = BLOCKS.get(ch);
@@ -191,8 +194,10 @@ function toBlock(ch) {
   if (n < 0 || n > 0xff) b = ch;
   else {
     const bit = (k) => (n >> k) & 1;
-    const top = bit(0) | bit(3) | bit(1) | bit(4), bottom = bit(2) | bit(5) | bit(6) | bit(7);
-    b = top && bottom ? "█" : top ? "▀" : bottom ? "▄" : " ";
+    const top = bit(0) + bit(3) + bit(1) + bit(4), bottom = bit(2) + bit(5) + bit(6) + bit(7);
+    const avg = (top + bottom) / 2;
+    b = top >= 2 && bottom >= 2 ? (avg >= 3.5 ? "█" : avg >= 2.5 ? "▓" : "▒")
+      : top >= 2 ? "▀" : bottom >= 2 ? "▄" : top + bottom ? "░" : " ";
   }
   BLOCKS.set(ch, b);
   return b;
