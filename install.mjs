@@ -57,6 +57,8 @@ const safe = (s) => (FANCY ? s : s.replace(/[«»•…♥✔✖❯]/g, (ch) => 
 
 const rgb = ([r, g, b]) => !COLOR ? "" : TRUECOLOR ? `\x1b[38;2;${r};${g};${b}m`
   : `\x1b[38;5;${16 + 36 * Math.round(r / 51) + 6 * Math.round(g / 51) + Math.round(b / 51)}m`;
+const bgRgb = ([r, g, b]) => !COLOR ? "" : TRUECOLOR ? `\x1b[48;2;${r};${g};${b}m`
+  : `\x1b[48;5;${16 + 36 * Math.round(r / 51) + 6 * Math.round(g / 51) + Math.round(b / 51)}m`;
 const RESET = COLOR ? "\x1b[0m" : "";
 const BOLD = COLOR ? "\x1b[1m" : "";
 const DIM = COLOR ? "\x1b[2m" : "";
@@ -165,12 +167,14 @@ function noisy(rows, amount) {
 }
 
 function paint(cells) {
-  let s = "", last = null;
-  for (const { ch, col } of cells) {
+  let s = "", last = null, lastBg = null;
+  for (const { ch, col, bg } of cells) {
+    // полублок: цвет символа - верхний «пиксель», цвет фона - нижний
+    if ((bg || null) !== lastBg) { s += bg ? bgRgb(bg) : COLOR ? "\x1b[49m" : ""; lastBg = bg || null; }
     if (ch !== " " && col !== last) { s += rgb(col); last = col; }
     s += ch;
   }
-  return s.replace(/\s+$/, "") + RESET;
+  return (lastBg ? s : s.replace(/\s+$/, "")) + RESET;
 }
 
 // кадры из tools/tui-intro/video2tui.py (.tui.gz): { fps, palette, braille, variants: [{ w, h, frames }] }
@@ -185,10 +189,11 @@ function pickVariant(data) {
   const rows = out.rows || 24, cols = width();
   const fit = all.filter((v) => v.h + 2 <= rows && v.w + 2 <= cols).sort((a, b) => b.w - a.w)[0];
   if (!fit) return null;
-  const v = { ...fit, fps: data.fps, palette: data.palette, braille: data.braille };
+  const v = { ...fit, fps: data.fps, palette: data.palette, braille: data.braille, half: data.half };
   // окно больше самого крупного варианта - растягиваем кадры под окно, сохраняя пропорции
   const H = Math.min(rows - 2, Math.floor((cols - 2) * fit.h / fit.w)), W = Math.round(H * fit.w / fit.h);
-  return data.braille && W > fit.w * 1.1 ? scaleVariant(v, W, H) : v;
+  if (W <= fit.w * 1.1) return v;
+  return data.half ? scaleHalf(v, W, H) : data.braille ? scaleVariant(v, W, H) : v;
 }
 
 // брайль-кадры крупнее: плотность точек исходного кадра (среднее по окну, которое накрывает новая
@@ -252,8 +257,41 @@ function toBlock(ch) {
   return b;
 }
 
+// кадры half: клетка - две цифры палитры (верх, низ), 0 - прозрачно. ▀ рисует верх цветом символа,
+// низ - цветом фона; если половина одна - ▀ или ▄ без фона. Полублоки есть и в старой консоли Windows
+function halfCells(data, i, AW) {
+  const s = data.frames[i], pad = Math.max(0, Math.floor((AW - data.w) / 2)), P = data.palette;
+  return Array.from({ length: data.h }, (_, y) => {
+    const cells = Array.from({ length: AW }, () => ({ ch: " ", col: DARK }));
+    for (let x = 0; x < data.w && pad + x < AW; x++) {
+      const k = (y * data.w + x) * 2, t = parseInt(s[k], 36), b = parseInt(s[k + 1], 36);
+      cells[pad + x] = t && b ? { ch: "▀", col: P[t], bg: P[b] } : t ? { ch: "▀", col: P[t] }
+        : b ? { ch: "▄", col: P[b] } : { ch: " ", col: DARK };
+    }
+    return cells;
+  });
+}
+
+// half-кадры крупнее самого большого варианта: каждый «пиксель» - ближайший исходный
+function scaleHalf(v, W, H) {
+  const make = (i) => {
+    const s = v.frames[i];
+    let buf = "";
+    for (let Y = 0; Y < H; Y++) for (let X = 0; X < W; X++) {
+      const sx = Math.floor(X * v.w / W);
+      for (const half of [0, 1]) {
+        const py = Math.floor((Y * 2 + half) * v.h * 2 / (H * 2)), k = ((py >> 1) * v.w + sx) * 2 + (py & 1);
+        buf += s[k];
+      }
+    }
+    return buf;
+  };
+  return { ...v, w: W, h: H, frames: new Array(v.frames.length), make };
+}
+
 function videoCells(data, i, AW) {
   if (data.make && data.frames[i] === undefined) data.frames[i] = data.make(i);
+  if (data.half) return halfCells(data, i, AW);
   const s = [...data.frames[i]], pad = Math.max(0, Math.floor((AW - data.w) / 2));
   const glyph = data.braille && !FANCY ? toBlock : (ch) => ch;
   return Array.from({ length: data.h }, (_, y) => {
