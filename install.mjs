@@ -45,13 +45,12 @@ const TTY = Boolean(out.isTTY) && !has("--plain") && !process.env.CI;
 const COLOR = TTY && !("NO_COLOR" in process.env);
 const TRUECOLOR = WIN || Boolean(process.env.WT_SESSION) || /truecolor|24bit/i.test(process.env.COLORTERM || "")
   || /iTerm|WezTerm|vscode|ghostty/i.test(process.env.TERM_PROGRAM || "");
-// в старой консоли Windows (conhost + Consolas) нет брайля и галочек. На Windows 11 cmd и PowerShell
-// по умолчанию открываются в Windows Terminal, но при такой передаче WT_SESSION не выставляется -
-// поэтому Windows 11 (сборка 22000+) считаем способной на брайль
-// AGENT_KIT_CONHOST=1 - показать, как это выглядит в старой консоли, на любой системе
-const WIN11 = WIN && Number(os.release().split(".")[2]) >= 22000;
-const FANCY = !process.env.AGENT_KIT_CONHOST && (!WIN || WIN11 || Boolean(process.env.WT_SESSION));
-const G = FANCY ? { spin: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", ok: "✔", fail: "✖" } : { spin: "|/-\\", ok: "√", fail: "x" };
+// в старой консоли Windows (conhost + Consolas) нет брайля и галочек. Windows Terminal их рисует, но
+// на Windows 11 cmd и PowerShell часто открываются в нём без WT_SESSION - тогда спрашиваем сам
+// терминал (probeTerminal). AGENT_KIT_CONHOST=1 - как в старой консоли, на любой системе
+let FANCY = !process.env.AGENT_KIT_CONHOST && (!WIN || Boolean(process.env.WT_SESSION));
+const glyphs = () => (FANCY ? { spin: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", ok: "✔", fail: "✖" } : { spin: "|/-\\", ok: "√", fail: "x" });
+let G = glyphs();
 // растровый шрифт старой консоли рисует только кодовую страницу 866: остальное - в ASCII
 const NARROW = { "«": "<", "»": ">", "•": "*", "…": "...", "♥": "<3", "✔": "v", "✖": "x", "❯": ">" };
 const safe = (s) => (FANCY ? s : s.replace(/[«»•…♥✔✖❯]/g, (ch) => NARROW[ch]));
@@ -573,7 +572,33 @@ async function choose(title, items, def = 0) {
   return sel;
 }
 
+// Windows без WT_SESSION: Primary Device Attributes (ESC [ c). Windows Terminal отвечает как VT500+
+// (ESC [ ? 6x ; …), старая консоль - ESC [ ? 1 ; 0 c или молчит. Нет ответа за 300 мс - старая консоль
+async function probeTerminal() {
+  if (!WIN || FANCY || process.env.AGENT_KIT_CONHOST || !TTY || !process.stdin.isTTY) return;
+  const stdin = process.stdin;
+  let got = "";
+  try {
+    stdin.setRawMode(true);
+    stdin.setEncoding("utf8");
+    stdin.resume();
+    const done = new Promise((resolve) => {
+      const onData = (d) => { got += d; if (/\x1b\[\?[\d;]*c/.test(got)) finish(); };
+      const timer = setTimeout(() => finish(), 300);
+      function finish() { clearTimeout(timer); stdin.off("data", onData); resolve(); }
+      stdin.on("data", onData);
+    });
+    out.write("\x1b[c");
+    await done;
+  } catch { /* без ответа - остаёмся на старой консоли */ }
+  try { stdin.setRawMode(false); } catch { /* уже не терминал */ }
+  stdin.pause();
+  const m = /\x1b\[\?(\d+)/.exec(got);
+  if (m && Number(m[1]) >= 60) { FANCY = true; G = glyphs(); }
+}
+
 async function main() {
+  await probeTerminal();
   await intro();
 
   if (DEMO) w(`\n  ${c(MINT, "Демо: ничего не скачивается и не устанавливается")}\n`);
